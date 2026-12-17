@@ -4,6 +4,7 @@ import { pollDeviceAccessToken, requestDeviceCode } from "./device-flow.js";
 import {
   createPkcePair,
   discoverAuthorizationServer,
+  registerOAuthClient,
   type OAuthAuthorizationServerMetadata,
 } from "./oauth-discovery.js";
 import {
@@ -90,91 +91,120 @@ export class AuthService {
    */
   private async runAuthorizationCodeFlow(
     metadata: OAuthAuthorizationServerMetadata,
-  ): Promise<string> {
+    preferredClientId?: string,
+  ): Promise<{ accessToken: string; oauthClientId: string }> {
     const { codeVerifier, codeChallenge } = createPkcePair();
     const state = createPkcePair().codeVerifier;
 
-    return new Promise<string>((resolve, reject) => {
-      const server = createServer((req, res) => {
-        const url = new URL(req.url ?? "/", "http://127.0.0.1");
-        if (url.pathname !== "/callback") {
-          res.writeHead(404).end("Not found");
-          return;
-        }
-        const error = url.searchParams.get("error");
-        const code = url.searchParams.get("code");
-        const returnedState = url.searchParams.get("state");
-        res
-          .writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
-          .end(
-            code && !error
-              ? "<html><body>Authorization complete — you can close this tab.</body></html>"
-              : "<html><body>Authorization failed — you can close this tab.</body></html>",
-          );
-        server.close();
-        if (error) {
-          reject(new Error(`authorization endpoint returned error: ${error}`));
-          return;
-        }
-        if (!code) {
-          reject(new Error("authorization endpoint returned no code"));
-          return;
-        }
-        if (returnedState !== state) {
-          reject(new Error("authorization state mismatch"));
-          return;
-        }
-        void this.exchangeAuthorizationCode(
-          metadata,
-          code,
-          codeVerifier,
-          redirectUri,
-        ).then(resolve, reject);
-      });
-
-      let redirectUri = "";
-      const onError = (error: Error) => {
-        server.close();
-        reject(error);
-      };
-      server.once("error", onError);
-      server.listen(this.redirectPort, "127.0.0.1", () => {
-        const address = server.address();
-        const port =
-          typeof address === "object" && address !== null
-            ? address.port
-            : this.redirectPort;
-        redirectUri = `http://127.0.0.1:${port}/callback`;
-        const authorize = new URL(metadata.authorization_endpoint);
-        authorize.searchParams.set("response_type", "code");
-        authorize.searchParams.set("client_id", this.clientId);
-        authorize.searchParams.set("redirect_uri", redirectUri);
-        authorize.searchParams.set("code_challenge", codeChallenge);
-        authorize.searchParams.set("code_challenge_method", "S256");
-        authorize.searchParams.set("state", state);
-        this.log(`Open ${authorize.toString()} and approve access.`);
-        void open(authorize.toString()).catch(() => {
-          this.log(
-            "Could not open a browser automatically; use the URL above.",
+    return new Promise<{ accessToken: string; oauthClientId: string }>(
+      (resolve, reject) => {
+        const server = createServer((req, res) => {
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          if (url.pathname !== "/callback") {
+            res.writeHead(404).end("Not found");
+            return;
+          }
+          const error = url.searchParams.get("error");
+          const code = url.searchParams.get("code");
+          const returnedState = url.searchParams.get("state");
+          res
+            .writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+            .end(
+              code && !error
+                ? "<html><body>Authorization complete — you can close this tab.</body></html>"
+                : "<html><body>Authorization failed — you can close this tab.</body></html>",
+            );
+          server.close();
+          if (error) {
+            reject(
+              new Error(`authorization endpoint returned error: ${error}`),
+            );
+            return;
+          }
+          if (!code) {
+            reject(new Error("authorization endpoint returned no code"));
+            return;
+          }
+          if (returnedState !== state) {
+            reject(new Error("authorization state mismatch"));
+            return;
+          }
+          void this.exchangeAuthorizationCode(
+            metadata,
+            oauthClientId,
+            code,
+            codeVerifier,
+            redirectUri,
+          ).then(
+            (accessToken) => resolve({ accessToken, oauthClientId }),
+            reject,
           );
         });
-      });
 
-      const timer = setTimeout(
-        () => {
+        let redirectUri = "";
+        let oauthClientId = preferredClientId ?? "";
+        const onError = (error: Error) => {
           server.close();
-          reject(
-            new Error("authorization-code flow timed out after 5 minutes"),
-          );
-        },
-        5 * 60 * 1000,
-      );
-      timer.unref();
-    });
+          reject(error);
+        };
+        server.once("error", onError);
+        server.listen(this.redirectPort, "127.0.0.1", async () => {
+          const address = server.address();
+          const port =
+            typeof address === "object" && address !== null
+              ? address.port
+              : this.redirectPort;
+          redirectUri = `http://127.0.0.1:${port}/callback`;
+          try {
+            // Kaneo requires a dynamically registered client; the static
+            // device-flow client_id is rejected (invalid_client). Register
+            // when we have no persisted id yet, then authorize with that id.
+            if (!oauthClientId) {
+              oauthClientId = (
+                await registerOAuthClient(metadata, redirectUri, "kaneo-mcp")
+              ).clientId;
+            }
+          } catch (error: unknown) {
+            server.close();
+            reject(
+              error instanceof Error
+                ? error
+                : new Error("client registration failed"),
+            );
+            return;
+          }
+          const authorize = new URL(metadata.authorization_endpoint);
+          authorize.searchParams.set("response_type", "code");
+          authorize.searchParams.set("client_id", oauthClientId);
+          authorize.searchParams.set("redirect_uri", redirectUri);
+          authorize.searchParams.set("code_challenge", codeChallenge);
+          authorize.searchParams.set("code_challenge_method", "S256");
+          authorize.searchParams.set("state", state);
+          this.log(`Open ${authorize.toString()} and approve access.`);
+          void open(authorize.toString()).catch(() => {
+            this.log(
+              "Could not open a browser automatically; use the URL above.",
+            );
+          });
+        });
+
+        const timer = setTimeout(
+          () => {
+            server.close();
+            reject(
+              new Error("authorization-code flow timed out after 5 minutes"),
+            );
+          },
+          5 * 60 * 1000,
+        );
+        timer.unref();
+      },
+    );
   }
 
   private async exchangeAuthorizationCode(
     metadata: OAuthAuthorizationServerMetadata,
+    oauthClientId: string,
     code: string,
     codeVerifier: string,
     redirectUri: string,
@@ -182,7 +212,7 @@ export class AuthService {
     const body = new URLSearchParams({
       grant_type: "authorization_code",
       code,
-      client_id: this.clientId,
+      client_id: oauthClientId,
       code_verifier: codeVerifier,
       redirect_uri: redirectUri,
     });
@@ -228,6 +258,9 @@ export class AuthService {
 
     this.activeGetAccessTokenPromise = (async () => {
       const cached = await loadCredentials();
+      // Cleared below on invalid tokens; kept here so a fresh OAuth login
+      // can reuse the persisted registered client instead of re-registering.
+      let persistedOAuthClientId = cached?.oauthClientId;
       if (
         cached &&
         cached.baseUrl === this.baseUrl &&
@@ -243,6 +276,7 @@ export class AuthService {
           return cached.accessToken;
         }
         await this.clearToken();
+        persistedOAuthClientId = undefined;
       }
 
       if (!this.forceDeviceFlow) {
@@ -252,14 +286,17 @@ export class AuthService {
             `OAuth discovery: authorization server at ${discovered.metadata.issuer}; starting authorization-code flow.`,
           );
           try {
-            const accessToken = await this.runAuthorizationCodeFlow(
-              discovered.metadata,
-            );
+            const { accessToken, oauthClientId } =
+              await this.runAuthorizationCodeFlow(
+                discovered.metadata,
+                persistedOAuthClientId,
+              );
             await saveCredentials({
               version: 1,
               baseUrl: this.baseUrl,
               clientId: this.clientId,
               accessToken,
+              oauthClientId,
             });
             return accessToken;
           } catch (error: unknown) {

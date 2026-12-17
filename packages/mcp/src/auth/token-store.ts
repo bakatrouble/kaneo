@@ -7,6 +7,8 @@ export type StoredCredentials = {
   baseUrl: string;
   clientId: string;
   accessToken: string;
+  /** Dynamically registered OAuth client_id (authorize/token flows). */
+  oauthClientId?: string;
 };
 
 const FILE_MODE = 0o600;

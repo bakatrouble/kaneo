@@ -137,3 +137,54 @@ export function createPkcePair(): {
   );
   return { codeVerifier, codeChallenge };
 }
+
+export type ClientRegistration = {
+  clientId: string;
+  redirectUris: string[];
+};
+
+/**
+ * RFC 7591 dynamic client registration. Kaneo's authorize endpoint only
+ * accepts clients it has registered (random UUID ids); the static
+ * `client_id` used for the device flow is rejected with `invalid_client`.
+ */
+export async function registerOAuthClient(
+  metadata: OAuthAuthorizationServerMetadata,
+  redirectUri: string,
+  clientName: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<ClientRegistration> {
+  const registrationEndpoint = metadata.registration_endpoint;
+  if (!registrationEndpoint) {
+    throw new Error("authorization server has no registration_endpoint");
+  }
+  const res = await fetchFn(registrationEndpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({
+      redirect_uris: [redirectUri],
+      client_name: clientName,
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code"],
+      response_types: ["code"],
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const payload: unknown = await res.json().catch(() => null);
+  const record = isRecord(payload) ? payload : null;
+  const clientId = record ? stringField(record, "client_id") : undefined;
+  if (!res.ok || !clientId) {
+    const detail =
+      record && typeof record.error === "string"
+        ? record.error
+        : `HTTP ${res.status}`;
+    throw new Error(`client registration failed: ${detail}`);
+  }
+  const uris =
+    record && Array.isArray(record.redirect_uris)
+      ? record.redirect_uris.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : [redirectUri];
+  return { clientId, redirectUris: uris };
+}

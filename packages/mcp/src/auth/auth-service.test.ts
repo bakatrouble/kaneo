@@ -17,6 +17,7 @@ const {
   openMock,
   discoverMock,
   pkceMock,
+  registerClientMock,
 } = vi.hoisted(() => ({
   loadCredentialsMock: vi.fn(),
   clearCredentialsMock: vi.fn(),
@@ -26,6 +27,7 @@ const {
   openMock: vi.fn(),
   discoverMock: vi.fn(),
   pkceMock: vi.fn(),
+  registerClientMock: vi.fn(),
 }));
 
 vi.mock("./token-store.js", () => ({
@@ -46,6 +48,7 @@ vi.mock("open", () => ({
 vi.mock("./oauth-discovery.js", () => ({
   discoverAuthorizationServer: discoverMock,
   createPkcePair: pkceMock,
+  registerOAuthClient: registerClientMock,
 }));
 
 describe("AuthService", () => {
@@ -60,6 +63,11 @@ describe("AuthService", () => {
     openMock.mockReset();
     discoverMock.mockReset();
     pkceMock.mockReset();
+    registerClientMock.mockReset();
+    registerClientMock.mockResolvedValue({
+      clientId: "registered-client-id",
+      redirectUris: [],
+    });
     // Default: discovery unavailable, so existing device-flow tests keep
     // their behavior unless a test opts into OAuth.
     discoverMock.mockResolvedValue({
@@ -217,11 +225,18 @@ describe("AuthService", () => {
 
     await expect(tokenPromise).resolves.toBe("oauth-token");
     expect(requestDeviceCodeMock).not.toHaveBeenCalled();
+    // Kaneo rejects unregistered client ids (invalid_client), so the flow
+    // must register first and authorize with the issued id.
+    expect(registerClientMock).toHaveBeenCalledTimes(1);
+    expect(new URL(authorizeUrl).searchParams.get("client_id")).toBe(
+      "registered-client-id",
+    );
     expect(saveCredentialsMock).toHaveBeenCalledWith({
       version: 1,
       baseUrl: "https://api.example.com",
       clientId: "kaneo-mcp",
       accessToken: "oauth-token",
+      oauthClientId: "registered-client-id",
     });
   });
 
