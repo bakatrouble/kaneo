@@ -81,6 +81,10 @@ function pluginListSchema() {
     id: z.string(),
     enabled: z.boolean().optional(),
     name: z.string().optional(),
+    workspace: z
+      .object({ enabled: z.boolean().optional() })
+      .passthrough()
+      .optional(),
   });
 }
 
@@ -99,11 +103,62 @@ function parseEnabledPlugins(payload: unknown): {
   const parsed = schema.safeParse(list);
   if (!parsed.success) return [];
   return parsed.data
-    .filter((plugin) => plugin.enabled === true)
+    .filter(
+      (plugin) => plugin.enabled === true || plugin.workspace?.enabled === true,
+    )
     .map((plugin) => ({
       id: plugin.id,
       name: plugin.name ?? plugin.id,
     }));
+}
+
+export type PluginToolsScheduler = {
+  setTimeout: (fn: () => void, ms: number) => unknown;
+  clearTimeout: (handle: unknown) => void;
+};
+
+const defaultScheduler: PluginToolsScheduler = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) =>
+    clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/**
+ * Schedules a background re-discovery sweep: the first attempt may run
+ * before the API can authenticate the discovery call (e.g. device flow
+ * still pending), so the sweep retries once and notifies clients via
+ * tools/list_changed when the server supports it.
+ */
+export function schedulePluginToolRediscovery(
+  server: {
+    sendToolListChanged?: () => Promise<void> | void;
+  },
+  client: PluginToolClient,
+  options: RegisterPluginToolsOptions,
+  scheduler: PluginToolsScheduler = defaultScheduler,
+): () => void {
+  let cancelled = false;
+  const registrar = server as unknown as ToolRegistrar;
+  const handle = scheduler.setTimeout(() => {
+    if (cancelled) return;
+    registerPluginTools(registrar, client, options)
+      .then(async (registered) => {
+        if (cancelled || registered.length === 0) return;
+        const notify = server.sendToolListChanged;
+        if (typeof notify === "function") {
+          await notify.call(server);
+        }
+      })
+      .catch((error: unknown) => {
+        console.error(
+          `[kaneo-mcp] plugin tool re-discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+  }, REDISCOVERY_DELAY_MS);
+  return () => {
+    cancelled = true;
+    scheduler.clearTimeout(handle);
+  };
 }
 
 function assertSafeBasePath(path: string): string {
@@ -161,16 +216,26 @@ export async function discoverPluginTools(
   client: PluginToolClient,
   options: PluginToolsOptions & { workspaceId: string },
 ): Promise<PluginDiscovery[]> {
+  console.error(
+    `[kaneo-mcp] plugin discovery: listing plugins for workspace ${options.workspaceId}`,
+  );
   const payload = await client.json(
     `/api/plugins?workspaceId=${encodeURIComponent(options.workspaceId)}`,
     { method: "GET" },
+  );
+  console.error(
+    `[kaneo-mcp] plugin discovery: list payload type=${Array.isArray(payload) ? "array" : typeof payload}`,
   );
   const enabled = parseEnabledPlugins(payload);
   const discoveries: PluginDiscovery[] = [];
   for (const plugin of enabled) {
     if (!PLUGIN_ID_PATTERN.test(plugin.id)) continue;
+    console.error(`[kaneo-mcp] plugin discovery: probing ${plugin.id}`);
     try {
       const tools = await fetchAdvertisedTools(client, plugin.id, options);
+      console.error(
+        `[kaneo-mcp] plugin discovery: ${plugin.id} -> ${tools.length} tools`,
+      );
       if (tools.length === 0) continue;
       discoveries.push({
         pluginId: plugin.id,
@@ -186,6 +251,9 @@ export async function discoverPluginTools(
   return discoveries;
 }
 
+/** Delay before a background re-discovery sweep (ms). */
+export const REDISCOVERY_DELAY_MS = 2_000;
+
 function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
   return fn()
     .then((data) => textResult(data))
@@ -193,6 +261,14 @@ function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
       errorResult(e instanceof Error ? e.message : String(e)),
     );
 }
+
+export type RegisterPluginToolsOptions = PluginToolsOptions & {
+  workspaceId: string;
+  /** Extra base paths to probe per plugin (e.g. task-scoped paths). */
+  paths?: string[];
+  /** Root names already registered by an earlier sweep (mutated in place). */
+  alreadyRegistered?: Set<string>;
+};
 
 /**
  * Registers each plugin's advertised tools directly on the MCP server at
@@ -203,11 +279,35 @@ function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
 export async function registerPluginTools(
   server: ToolRegistrar,
   client: PluginToolClient,
-  options: PluginToolsOptions & { workspaceId: string },
+  options: RegisterPluginToolsOptions,
 ): Promise<string[]> {
-  const discoveries = await discoverPluginTools(client, options);
+  const { paths, alreadyRegistered: _already, workspaceId } = options;
+  void _already;
+  // Probe the configured scope, plus explicit nested paths. Scopes are
+  // built explicitly so a path override never leaks into the project sweep.
+  const scopes: PluginToolsOptions[] = [
+    {
+      ...(options.projectId ? { projectId: options.projectId } : {}),
+      ...(options.path ? { path: options.path } : {}),
+    },
+  ];
+  if (options.path && options.projectId) {
+    scopes.push({ projectId: options.projectId });
+  }
+  for (const path of paths ?? []) {
+    scopes.push({ path });
+  }
+  const discoveries: PluginDiscovery[] = [];
+  for (const scope of scopes) {
+    discoveries.push(
+      ...(await discoverPluginTools(client, {
+        workspaceId,
+        ...scope,
+      })),
+    );
+  }
   const registered: string[] = [];
-  const taken = new Set<string>();
+  const taken = options.alreadyRegistered ?? new Set<string>();
 
   for (const discovery of discoveries) {
     for (const tool of discovery.tools) {
@@ -215,7 +315,7 @@ export async function registerPluginTools(
       if (taken.has(rootName)) continue;
       taken.add(rootName);
       const base = basePathFor(discovery.pluginId, {
-        ...options,
+        ...(options.projectId ? { projectId: options.projectId } : {}),
         path: discovery.path,
       });
       server.registerTool(

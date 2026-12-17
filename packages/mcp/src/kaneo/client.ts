@@ -29,6 +29,12 @@ export class KaneoClient {
     const token = await this.auth.getAccessToken();
     const headers = new Headers(init?.headers);
     headers.set("Authorization", `Bearer ${token}`);
+    // Kaneo's API-key plugin accepts keys via the x-api-key header
+    // (apiKeyHeaders); dual-send so static keys work on every route,
+    // including plugin-host endpoints that reject Bearer API keys.
+    if (this.auth.usingApiKey && !headers.has("x-api-key")) {
+      headers.set("x-api-key", token);
+    }
     if (init?.body != null && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }

@@ -2,7 +2,10 @@ import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { AuthService } from "./auth/auth-service.js";
 import { KaneoClient } from "./kaneo/client.js";
-import { registerPluginTools } from "./tools/plugin-tools.js";
+import {
+  registerPluginTools,
+  schedulePluginToolRediscovery,
+} from "./tools/plugin-tools.js";
 import { registerTools } from "./tools/register.js";
 import { normalizeBaseUrl } from "./utils/normalize-base-url.js";
 
@@ -33,15 +36,30 @@ export function createMcpServer(): McpServer {
   const pluginProjectId = process.env.KANEO_PLUGIN_PROJECT_ID || undefined;
   const pluginPath = process.env.KANEO_PLUGIN_PATH || undefined;
   if (pluginWorkspaceId) {
-    registerPluginTools(server, client, {
+    const pluginOptions = {
       workspaceId: pluginWorkspaceId,
       ...(pluginProjectId ? { projectId: pluginProjectId } : {}),
       ...(pluginPath ? { path: pluginPath } : {}),
-    }).catch((error: unknown) => {
-      console.error(
-        `[kaneo-mcp] plugin tool discovery failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    });
+    };
+    const alreadyRegistered = new Set<string>();
+    registerPluginTools(server, client, {
+      ...pluginOptions,
+      alreadyRegistered,
+    })
+      .then(() => {
+        // Plugin discovery can race auth/device-flow at startup; retry
+        // once in the background and notify clients if tools appear late.
+        schedulePluginToolRediscovery(server, client, {
+          ...pluginOptions,
+          alreadyRegistered,
+        });
+      })
+      .catch((error: unknown) => {
+        console.error(
+          `[kaneo-mcp] plugin tool discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        schedulePluginToolRediscovery(server, client, pluginOptions);
+      });
   }
 
   return server;
