@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   discoverPluginTools,
+  discoverPluginToolsAcrossWorkspaces,
+  parseWorkspaceIds,
   pluginToolPrefix,
   registerPluginTools,
 } from "./plugin-tools.js";
@@ -111,6 +113,62 @@ describe("discoverPluginTools", () => {
     expect(
       calls.some((c) => c.path.includes("/api/plugins/kaneo-plugin-off/")),
     ).toBe(false);
+  });
+});
+
+describe("parseWorkspaceIds", () => {
+  it("handles array and wrapped payloads, dedupes", () => {
+    expect(parseWorkspaceIds([{ id: "ws-1" }, { id: "ws-2" }])).toEqual([
+      "ws-1",
+      "ws-2",
+    ]);
+    expect(
+      parseWorkspaceIds({ data: [{ id: "ws-1" }, { id: "ws-1" }] }),
+    ).toEqual(["ws-1"]);
+    expect(parseWorkspaceIds({ nope: true })).toEqual([]);
+    expect(parseWorkspaceIds(null)).toEqual([]);
+  });
+});
+
+describe("discoverPluginToolsAcrossWorkspaces", () => {
+  it("enumerates accessible workspaces when none is pinned", async () => {
+    const { client, calls } = createClientMock();
+    // Wrap the mock so organization/list resolves.
+    const wrapped = {
+      json: vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/auth/organization/list") {
+          return [{ id: "ws-1" }, { id: "ws-2" }];
+        }
+        return client.json(path, init);
+      }),
+    };
+    const discoveries = await discoverPluginToolsAcrossWorkspaces(
+      wrapped as never,
+      { projectId: "p1" },
+    );
+    // Lead Ops found once (deduped across the two mock workspaces).
+    expect(discoveries.map((d) => d.pluginId)).toEqual([
+      "kaneo-plugin-lead-ops",
+    ]);
+    expect(discoveries[0]?.workspaceId).toBe("ws-1");
+    expect(
+      calls.some((c) => c.path.startsWith("/api/plugins?workspaceId=ws-2")),
+    ).toBe(true);
+  });
+
+  it("uses the pinned workspace without listing organizations", async () => {
+    const { client } = createClientMock();
+    const discoveries = await discoverPluginToolsAcrossWorkspaces(
+      client as never,
+      { workspaceId: "ws-1", projectId: "p1" },
+    );
+    expect(discoveries.map((d) => d.pluginId)).toEqual([
+      "kaneo-plugin-lead-ops",
+    ]);
+    expect(client.json).not.toHaveBeenCalledWith(
+      "/api/auth/organization/list",
+      expect.anything(),
+    );
   });
 });
 
