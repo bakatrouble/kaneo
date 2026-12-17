@@ -26,6 +26,8 @@ DEVICE_AUTH_CLIENT_IDS=kaneo-cli,kaneo-mcp,your-client-id
 | `KANEO_API_URL` | Kaneo API origin (default `http://localhost:1337`). Do not include `/api`. |
 | `KANEO_MCP_CLIENT_ID` | Device-flow client id (default `kaneo-mcp`). Must match `DEVICE_AUTH_CLIENT_IDS` on the server. |
 | `KANEO_API_KEY` | **Optional.** A Kaneo API key (create one under Settings → Account → Developer). When set, the server authenticates with it as a Bearer token and skips the interactive device flow. Use this for headless/Docker setups. |
+| `KANEO_AUTH_FORCE_DEVICE_FLOW` | **Optional.** Set to `true` to skip OAuth discovery and always use the Better Auth device flow. By default the server first discovers the authorization server (`/.well-known/oauth-authorization-server/api`) and uses authorization-code + PKCE when advertised, falling back to device flow otherwise. |
+| `KANEO_OAUTH_REDIRECT_PORT` | **Optional.** Loopback redirect port for the authorization-code flow (default `0` = ephemeral). |
 | `KANEO_PLUGIN_WORKSPACE_ID` | **Optional.** Pin plugin tool discovery to one workspace. Omit to auto-discover across every workspace the signed-in user can access; either way, enabled plugins' advertised tools are registered at root level (`outline_search_docs`, `lead_ops_audit_slice`, …). |
 | `KANEO_PLUGIN_PROJECT_ID` | **Optional.** Project scope for plugin discovery (plugins at `/projects/<id>/mcp/tools`). |
 | `KANEO_PLUGIN_PATH` | **Optional.** Explicit nested base path for plugin discovery (e.g. `/projects/<id>/tasks/<id>` for task-scoped tools). Overrides the project scope. |

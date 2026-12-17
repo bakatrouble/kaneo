@@ -20,7 +20,15 @@ export function createMcpServer(): McpServer {
   );
   const clientId = process.env.KANEO_MCP_CLIENT_ID || "kaneo-mcp";
   const apiKey = process.env.KANEO_API_KEY || undefined;
-  const auth = new AuthService({ baseUrl, clientId, apiKey });
+  const forceDeviceFlow = process.env.KANEO_AUTH_FORCE_DEVICE_FLOW === "true";
+  const redirectPort = Number(process.env.KANEO_OAUTH_REDIRECT_PORT || 0);
+  const auth = new AuthService({
+    baseUrl,
+    clientId,
+    apiKey,
+    forceDeviceFlow,
+    redirectPort: Number.isFinite(redirectPort) ? redirectPort : 0,
+  });
   const client = new KaneoClient({ baseUrl, auth });
   const server = new McpServer({
     name: "kaneo-mcp",

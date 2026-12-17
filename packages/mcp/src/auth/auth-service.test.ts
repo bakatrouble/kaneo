@@ -15,6 +15,8 @@ const {
   requestDeviceCodeMock,
   pollDeviceAccessTokenMock,
   openMock,
+  discoverMock,
+  pkceMock,
 } = vi.hoisted(() => ({
   loadCredentialsMock: vi.fn(),
   clearCredentialsMock: vi.fn(),
@@ -22,6 +24,8 @@ const {
   requestDeviceCodeMock: vi.fn(),
   pollDeviceAccessTokenMock: vi.fn(),
   openMock: vi.fn(),
+  discoverMock: vi.fn(),
+  pkceMock: vi.fn(),
 }));
 
 vi.mock("./token-store.js", () => ({
@@ -39,6 +43,11 @@ vi.mock("open", () => ({
   default: openMock,
 }));
 
+vi.mock("./oauth-discovery.js", () => ({
+  discoverAuthorizationServer: discoverMock,
+  createPkcePair: pkceMock,
+}));
+
 describe("AuthService", () => {
   const originalFetch = globalThis.fetch;
 
@@ -49,6 +58,19 @@ describe("AuthService", () => {
     requestDeviceCodeMock.mockReset();
     pollDeviceAccessTokenMock.mockReset();
     openMock.mockReset();
+    discoverMock.mockReset();
+    pkceMock.mockReset();
+    // Default: discovery unavailable, so existing device-flow tests keep
+    // their behavior unless a test opts into OAuth.
+    discoverMock.mockResolvedValue({
+      status: "unavailable",
+      reason: "test default",
+    });
+    // Default PKCE pair (two calls per flow: verifier + state).
+    pkceMock.mockReturnValue({
+      codeVerifier: "test-verifier",
+      codeChallenge: "test-challenge",
+    });
   });
 
   afterEach(() => {
@@ -147,5 +169,108 @@ describe("AuthService", () => {
       clientId: "kaneo-mcp",
       accessToken: "fresh-token",
     });
+  });
+
+  it("uses authorization-code flow when OAuth metadata advertises PKCE", async () => {
+    loadCredentialsMock.mockResolvedValue(null);
+    discoverMock.mockResolvedValue({
+      status: "available",
+      metadata: {
+        issuer: "https://api.example.com/api",
+        authorization_endpoint: "https://api.example.com/api/mcp/authorize",
+        token_endpoint: "https://api.example.com/api/mcp/token",
+      },
+    });
+    openMock.mockResolvedValue(undefined);
+
+    const fetchMock = vi.fn(
+      async (url: string | URL | Request, _init?: RequestInit) => {
+        const href = String(url);
+        if (href.includes("/api/mcp/token")) {
+          return new Response(JSON.stringify({ access_token: "oauth-token" }), {
+            status: 200,
+          });
+        }
+        return new Response("{}", { status: 200 });
+      },
+    );
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    const service = new AuthService({
+      baseUrl: "https://api.example.com",
+      clientId: "kaneo-mcp",
+    });
+
+    const tokenPromise = service.getAccessToken();
+    // Let discovery + loopback listen settle, then hit the callback the
+    // same way a browser redirect would.
+    await vi.waitFor(() => expect(openMock).toHaveBeenCalledTimes(1));
+    const authorizeUrl = String(openMock.mock.calls[0]?.[0]);
+    const redirectUri = new URL(authorizeUrl).searchParams.get("redirect_uri");
+    const state = new URL(authorizeUrl).searchParams.get("state");
+    expect(redirectUri).toContain("127.0.0.1");
+    const callback = new URL(redirectUri as string);
+    callback.searchParams.set("code", "test-code");
+    callback.searchParams.set("state", state ?? "");
+    // Real fetch: the loopback server is a genuine node:http server.
+    await originalFetch(callback.toString());
+
+    await expect(tokenPromise).resolves.toBe("oauth-token");
+    expect(requestDeviceCodeMock).not.toHaveBeenCalled();
+    expect(saveCredentialsMock).toHaveBeenCalledWith({
+      version: 1,
+      baseUrl: "https://api.example.com",
+      clientId: "kaneo-mcp",
+      accessToken: "oauth-token",
+    });
+  });
+
+  it("falls back to device flow when the OAuth flow fails", async () => {
+    loadCredentialsMock.mockResolvedValue(null);
+    discoverMock.mockResolvedValue({
+      status: "available",
+      metadata: {
+        issuer: "https://api.example.com/api",
+        authorization_endpoint: "https://api.example.com/api/mcp/authorize",
+        token_endpoint: "https://api.example.com/api/mcp/token",
+      },
+    });
+    openMock.mockResolvedValue(undefined);
+    // Token endpoint rejects: OAuth path must fail soft into device flow.
+    globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+      if (String(url).includes("/api/mcp/token")) {
+        return new Response(JSON.stringify({ error: "invalid_grant" }), {
+          status: 400,
+        });
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    requestDeviceCodeMock.mockResolvedValue({
+      device_code: "device-code",
+      user_code: "ABCD-EFGH",
+      verification_uri: "https://verify.example.com",
+      interval: 5,
+    });
+    pollDeviceAccessTokenMock.mockResolvedValue("device-token");
+
+    const service = new AuthService({
+      baseUrl: "https://api.example.com",
+      clientId: "kaneo-mcp",
+    });
+    const tokenPromise = service.getAccessToken();
+    await vi.waitFor(() => expect(openMock).toHaveBeenCalledTimes(1));
+    const redirectUri = new URL(
+      String(openMock.mock.calls[0]?.[0]),
+    ).searchParams.get("redirect_uri");
+    const state = new URL(String(openMock.mock.calls[0]?.[0])).searchParams.get(
+      "state",
+    );
+    const callback = new URL(redirectUri as string);
+    callback.searchParams.set("code", "bad-code");
+    callback.searchParams.set("state", state ?? "");
+    await originalFetch(callback.toString()).catch(() => undefined);
+
+    await expect(tokenPromise).resolves.toBe("device-token");
+    expect(requestDeviceCodeMock).toHaveBeenCalledTimes(1);
   });
 });
