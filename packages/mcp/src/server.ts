@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { AuthService } from "./auth/auth-service.js";
 import { KaneoClient } from "./kaneo/client.js";
+import { registerPluginTools } from "./tools/plugin-tools.js";
 import { registerTools } from "./tools/register.js";
 import { normalizeBaseUrl } from "./utils/normalize-base-url.js";
 
@@ -23,5 +24,25 @@ export function createMcpServer(): McpServer {
     version: packageVersion,
   });
   registerTools(server, { client });
+
+  // Root-level plugin tools: when a workspace/project/path scope is
+  // configured, probe enabled plugins for advertised MCP tools and register
+  // them directly (e.g. outline_search_docs). Discovery is best-effort at
+  // startup and never blocks serving core tools.
+  const pluginWorkspaceId = process.env.KANEO_PLUGIN_WORKSPACE_ID || undefined;
+  const pluginProjectId = process.env.KANEO_PLUGIN_PROJECT_ID || undefined;
+  const pluginPath = process.env.KANEO_PLUGIN_PATH || undefined;
+  if (pluginWorkspaceId) {
+    registerPluginTools(server, client, {
+      workspaceId: pluginWorkspaceId,
+      ...(pluginProjectId ? { projectId: pluginProjectId } : {}),
+      ...(pluginPath ? { path: pluginPath } : {}),
+    }).catch((error: unknown) => {
+      console.error(
+        `[kaneo-mcp] plugin tool discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+
   return server;
 }
