@@ -28,39 +28,42 @@ export function createMcpServer(): McpServer {
   });
   registerTools(server, { client });
 
-  // Root-level plugin tools: when a workspace/project/path scope is
-  // configured, probe enabled plugins for advertised MCP tools and register
-  // them directly (e.g. outline_search_docs). Discovery is best-effort at
-  // startup and never blocks serving core tools.
+  // Root-level plugin tools: enabled plugins advertising MCP tools are
+  // probed at startup and registered directly (e.g. outline_search_docs).
+  // Discovery defaults to every accessible workspace; pin one with
+  // KANEO_PLUGIN_WORKSPACE_ID, and narrow scope with
+  // KANEO_PLUGIN_PROJECT_ID / KANEO_PLUGIN_PATH. Discovery is best-effort
+  // and never blocks serving core tools.
   const pluginWorkspaceId = process.env.KANEO_PLUGIN_WORKSPACE_ID || undefined;
   const pluginProjectId = process.env.KANEO_PLUGIN_PROJECT_ID || undefined;
   const pluginPath = process.env.KANEO_PLUGIN_PATH || undefined;
-  if (pluginWorkspaceId) {
-    const pluginOptions = {
-      workspaceId: pluginWorkspaceId,
-      ...(pluginProjectId ? { projectId: pluginProjectId } : {}),
-      ...(pluginPath ? { path: pluginPath } : {}),
-    };
-    const alreadyRegistered = new Set<string>();
-    registerPluginTools(server, client, {
-      ...pluginOptions,
-      alreadyRegistered,
-    })
-      .then(() => {
-        // Plugin discovery can race auth/device-flow at startup; retry
-        // once in the background and notify clients if tools appear late.
-        schedulePluginToolRediscovery(server, client, {
-          ...pluginOptions,
-          alreadyRegistered,
-        });
-      })
-      .catch((error: unknown) => {
-        console.error(
-          `[kaneo-mcp] plugin tool discovery failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        schedulePluginToolRediscovery(server, client, pluginOptions);
+  const pluginOptions = {
+    ...(pluginWorkspaceId ? { workspaceId: pluginWorkspaceId } : {}),
+    ...(pluginProjectId ? { projectId: pluginProjectId } : {}),
+    ...(pluginPath ? { path: pluginPath } : {}),
+  };
+  const alreadyRegistered = new Set<string>();
+  registerPluginTools(server, client, {
+    ...pluginOptions,
+    alreadyRegistered,
+  })
+    .then(() => {
+      // Plugin discovery can race auth/device-flow at startup; retry
+      // once in the background and notify clients if tools appear late.
+      schedulePluginToolRediscovery(server, client, {
+        ...pluginOptions,
+        alreadyRegistered,
       });
-  }
+    })
+    .catch((error: unknown) => {
+      console.error(
+        `[kaneo-mcp] plugin tool discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      schedulePluginToolRediscovery(server, client, {
+        ...pluginOptions,
+        alreadyRegistered,
+      });
+    });
 
   return server;
 }

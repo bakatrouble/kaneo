@@ -15,6 +15,7 @@ export type PluginDiscovery = {
   pluginId: string;
   pluginName: string;
   prefix: string;
+  workspaceId: string;
   path?: string;
   tools: AdvertisedTool[];
 };
@@ -86,6 +87,36 @@ function pluginListSchema() {
       .passthrough()
       .optional(),
   });
+}
+
+const workspaceListSchema = z.array(z.object({ id: z.string() }).passthrough());
+
+export function parseWorkspaceIds(payload: unknown): string[] {
+  const list = Array.isArray(payload)
+    ? payload
+    : isRecord(payload) && Array.isArray(payload.data)
+      ? payload.data
+      : isRecord(payload) && Array.isArray(payload.workspaces)
+        ? payload.workspaces
+        : isRecord(payload) && Array.isArray(payload.organizations)
+          ? payload.organizations
+          : [];
+  const parsed = workspaceListSchema.safeParse(list);
+  if (!parsed.success) return [];
+  const ids: string[] = [];
+  for (const item of parsed.data) {
+    if (item.id && !ids.includes(item.id)) ids.push(item.id);
+  }
+  return ids;
+}
+
+async function listAccessibleWorkspaceIds(
+  client: PluginToolClient,
+): Promise<string[]> {
+  const payload = await client.json("/api/auth/organization/list", {
+    method: "GET",
+  });
+  return parseWorkspaceIds(payload);
 }
 
 function parseEnabledPlugins(payload: unknown): {
@@ -241,11 +272,52 @@ export async function discoverPluginTools(
         pluginId: plugin.id,
         pluginName: plugin.name,
         prefix: pluginToolPrefix(plugin.id),
+        workspaceId: options.workspaceId,
         ...(options.path ? { path: options.path } : {}),
         tools,
       });
     } catch {
       // Plugin does not implement the discovery convention; skip it.
+    }
+  }
+  return discoveries;
+}
+
+/**
+ * Discovers plugin tools across workspaces. With no explicit workspaceId,
+ * enumerates every workspace the signed-in user can access (same endpoint
+ * as the core `list_workspaces` tool) and probes each one, deduping by
+ * root tool name.
+ */
+export async function discoverPluginToolsAcrossWorkspaces(
+  client: PluginToolClient,
+  options: PluginToolsOptions & { workspaceId?: string },
+): Promise<PluginDiscovery[]> {
+  let workspaceIds: string[] = [];
+  if (options.workspaceId) {
+    workspaceIds = [options.workspaceId];
+  } else {
+    workspaceIds = await listAccessibleWorkspaceIds(client);
+    if (workspaceIds.length === 0) {
+      console.error(
+        "[kaneo-mcp] plugin discovery: no accessible workspaces to probe",
+      );
+      return [];
+    }
+  }
+
+  const discoveries: PluginDiscovery[] = [];
+  const seenPlugins = new Set<string>();
+  for (const workspaceId of workspaceIds) {
+    const found = await discoverPluginTools(client, {
+      ...options,
+      workspaceId,
+    });
+    for (const discovery of found) {
+      const key = `${discovery.pluginId}\u0000${discovery.path ?? ""}`;
+      if (seenPlugins.has(key)) continue;
+      seenPlugins.add(key);
+      discoveries.push(discovery);
     }
   }
   return discoveries;
@@ -263,7 +335,9 @@ function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
 }
 
 export type RegisterPluginToolsOptions = PluginToolsOptions & {
-  workspaceId: string;
+  /** Optional: pin discovery to one workspace. Omit to probe every
+   * workspace the signed-in user can access. */
+  workspaceId?: string;
   /** Extra base paths to probe per plugin (e.g. task-scoped paths). */
   paths?: string[];
   /** Root names already registered by an earlier sweep (mutated in place). */
@@ -300,8 +374,8 @@ export async function registerPluginTools(
   const discoveries: PluginDiscovery[] = [];
   for (const scope of scopes) {
     discoveries.push(
-      ...(await discoverPluginTools(client, {
-        workspaceId,
+      ...(await discoverPluginToolsAcrossWorkspaces(client, {
+        ...(workspaceId ? { workspaceId } : {}),
         ...scope,
       })),
     );
